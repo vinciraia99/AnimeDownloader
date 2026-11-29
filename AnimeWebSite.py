@@ -23,10 +23,21 @@ CONNECT_TIMEOUT = 10
 READ_TIMEOUT = 60
 
 MAX_RETRIES_PER_EPISODE = 20
+MAX_RETRIES_PER_SEGMENT = 5
 INITIAL_RETRY_DELAY = 2.0
 MAX_RETRY_DELAY = 60.0
 
+# Secondi concessi ai worker per chiudersi da soli dopo Ctrl+C, poi vengono terminati.
+GRACEFUL_STOP_TIMEOUT = 3.0
+
 USER_AGENT = "Mozilla/5.0"
+
+# Errori HTTP 4xx per cui ha senso riprovare; gli altri 4xx (404, 403, 410...) sono definitivi.
+RETRYABLE_CLIENT_STATUSES = {408, 425, 429}
+
+
+class DownloadStopped(Exception):
+    """Sollevata nei worker quando il processo principale chiede lo stop (Ctrl+C)."""
 
 
 def _build_session() -> requests.Session:
@@ -42,7 +53,7 @@ def _build_session() -> requests.Session:
         allowed_methods=["HEAD", "GET"],
         raise_on_status=False,
     )
-    adapter = HTTPAdapter(max_retries=retry, pool_connections=100, pool_maxsize=100)
+    adapter = HTTPAdapter(max_retries=retry, pool_connections=NUM_SEGMENTS * 2, pool_maxsize=NUM_SEGMENTS * 2)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
 
@@ -51,16 +62,17 @@ def _build_session() -> requests.Session:
 
 
 def _is_retryable_exception(exc: Exception) -> bool:
-    if isinstance(exc, requests.exceptions.Timeout):
+    if isinstance(exc, DownloadStopped):
+        return False
+
+    if isinstance(exc, requests.exceptions.HTTPError):
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+        if status is not None and 400 <= status < 500:
+            return status in RETRYABLE_CLIENT_STATUSES
         return True
 
-    if isinstance(exc, requests.exceptions.ConnectionError):
-        msg = str(exc).lower()
-        if "read timed out" in msg or "timed out" in msg:
-            return True
-        return True
-
-    if isinstance(exc, requests.exceptions.RequestException):
+    if isinstance(exc, (requests.exceptions.RequestException, IOError)):
         return True
 
     return False
@@ -92,52 +104,78 @@ def _download_segment(
     start: int,
     end: int,
     tmp_path: str,
-    file_lock: threading.Lock,
-    progress_lock: threading.Lock,
-    shared_progress: Dict[str, int],
     advance_cb,
-    stop_flag: threading.Event,
+    abort_flag: threading.Event,
+    stop_event,
     timeout: int,
 ) -> None:
-    headers = {"Range": f"bytes={start}-{end}"}
-    local_written = start
+    """Scarica i byte [start, end] scrivendoli nella stessa posizione del file temporaneo.
 
-    with session.get(
-        url,
-        headers=headers,
-        stream=True,
-        timeout=(CONNECT_TIMEOUT, timeout),
-    ) as r:
-        r.raise_for_status()
+    Ogni segmento usa il proprio file handle e scrive in una regione disgiunta,
+    quindi non serve un lock tra i thread. In caso di errore di rete il segmento
+    riprende dall'ultimo byte scritto invece di ripartire da capo.
+    """
+    position = start
 
-        for chunk in r.iter_content(chunk_size=CHUNK_SIZE):
-            if stop_flag.is_set():
+    with open(tmp_path, "r+b") as f:
+        for attempt in range(1, MAX_RETRIES_PER_SEGMENT + 1):
+            if position > end:
+                return
+            try:
+                headers = {"Range": f"bytes={position}-{end}"}
+                with session.get(
+                    url,
+                    headers=headers,
+                    stream=True,
+                    timeout=(CONNECT_TIMEOUT, timeout),
+                ) as r:
+                    r.raise_for_status()
+                    if r.status_code != 206:
+                        # Il server ha ignorato il Range: scrivere qui corromperebbe il file.
+                        raise IOError(f"Il server non ha rispettato il Range (HTTP {r.status_code})")
+
+                    f.seek(position)
+                    for chunk in r.iter_content(chunk_size=CHUNK_SIZE):
+                        if stop_event.is_set():
+                            raise DownloadStopped()
+                        if abort_flag.is_set():
+                            return
+                        if not chunk:
+                            continue
+
+                        remaining = end - position + 1
+                        if len(chunk) > remaining:
+                            chunk = chunk[:remaining]
+                        f.write(chunk)
+                        position += len(chunk)
+                        advance_cb(len(chunk))
+
+                        if position > end:
+                            break
+
+                if position <= end:
+                    raise IOError(
+                        f"Segmento troncato: mancano {end - position + 1} byte (range {start}-{end})"
+                    )
                 return
 
-            if not chunk:
-                continue
-
-            with file_lock:
-                with open(tmp_path, "r+b") as f:
-                    f.seek(local_written)
-                    f.write(chunk)
-
-            local_written += len(chunk)
-
-            with progress_lock:
-                shared_progress["bytes"] += len(chunk)
-
-            advance_cb(len(chunk))
+            except Exception as e:
+                if attempt >= MAX_RETRIES_PER_SEGMENT or not _is_retryable_exception(e) or abort_flag.is_set():
+                    raise
+                if stop_event.wait(_compute_retry_delay(attempt)):
+                    raise DownloadStopped()
 
 
 def _download_single_stream(
     session: requests.Session,
     url: str,
     tmp: Path,
-    queue_result,
-    name: str,
+    total_bytes: int,
+    advance_cb,
+    stop_event,
     timeout: int,
 ) -> None:
+    written = 0
     with session.get(
         url,
         stream=True,
@@ -147,10 +185,16 @@ def _download_single_stream(
 
         with open(tmp, "wb") as f:
             for chunk in r.iter_content(chunk_size=CHUNK_SIZE):
+                if stop_event.is_set():
+                    raise DownloadStopped()
                 if not chunk:
                     continue
                 f.write(chunk)
-                queue_result.put(("advance", name, len(chunk)))
+                written += len(chunk)
+                advance_cb(len(chunk))
+
+    if total_bytes > 0 and written != total_bytes:
+        raise IOError(f"Download incompleto: attesi {total_bytes} byte, ricevuti {written}")
 
 
 def _download_segmented(
@@ -158,21 +202,15 @@ def _download_segmented(
     url: str,
     tmp: Path,
     total_bytes: int,
-    queue_result,
-    name: str,
+    advance_cb,
+    stop_event,
     timeout: int,
 ) -> None:
     _prepare_tmp_file(tmp, total_bytes)
 
-    file_lock = threading.Lock()
-    progress_lock = threading.Lock()
-    stop_flag = threading.Event()
+    abort_flag = threading.Event()
     segment_errors: List[Exception] = []
     error_lock = threading.Lock()
-    shared_progress = {"bytes": 0}
-
-    def advance_cb(n: int):
-        queue_result.put(("advance", name, n))
 
     def run_segment(seg_start: int, seg_end: int):
         try:
@@ -182,24 +220,23 @@ def _download_segmented(
                 start=seg_start,
                 end=seg_end,
                 tmp_path=str(tmp),
-                file_lock=file_lock,
-                progress_lock=progress_lock,
-                shared_progress=shared_progress,
                 advance_cb=advance_cb,
-                stop_flag=stop_flag,
+                abort_flag=abort_flag,
+                stop_event=stop_event,
                 timeout=timeout,
             )
         except Exception as e:
-            stop_flag.set()
+            abort_flag.set()
             with error_lock:
                 segment_errors.append(e)
 
-    seg_size = total_bytes // NUM_SEGMENTS
+    num_segments = max(1, min(NUM_SEGMENTS, total_bytes // CHUNK_SIZE))
+    seg_size = total_bytes // num_segments
     threads: List[threading.Thread] = []
 
-    for i in range(NUM_SEGMENTS):
+    for i in range(num_segments):
         seg_start = i * seg_size
-        seg_end = (seg_start + seg_size - 1) if i < NUM_SEGMENTS - 1 else (total_bytes - 1)
+        seg_end = (seg_start + seg_size - 1) if i < num_segments - 1 else (total_bytes - 1)
 
         t = threading.Thread(
             target=run_segment,
@@ -213,33 +250,51 @@ def _download_segmented(
         t.join()
 
     if segment_errors:
+        # Se lo stop è stato richiesto, quello è il motivo "vero" dell'interruzione.
+        for e in segment_errors:
+            if isinstance(e, DownloadStopped):
+                raise e
         raise segment_errors[0]
-
-    final_size = tmp.stat().st_size if tmp.exists() else 0
-    if final_size != total_bytes:
-        raise IOError(f"File temporaneo incompleto: attesi {total_bytes} byte, trovati {final_size}")
 
 
 def _download_one_worker(
-    ep: Dict,
+    name: str,
+    url: str,
     download_dir_str: str,
     queue_result,
+    stop_event,
     timeout: int = READ_TIMEOUT,
     max_retries: int = MAX_RETRIES_PER_EPISODE,
 ) -> None:
-    name = ep["name"]
-    url = ep["url"]
+    # Il Ctrl+C lo gestisce SOLO il processo principale: su Windows il segnale arriva
+    # a tutti i processi della console e, senza questa riga, ogni worker morirebbe
+    # con un traceback KeyboardInterrupt lasciando messaggi a metà nella coda.
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except Exception:
+        pass
+
     download_dir = Path(download_dir_str)
     dest = download_dir / name
     tmp = download_dir / f"{name}.tmp"
 
     session = _build_session()
+    attempt_bytes = 0
+
+    def advance_cb(n: int):
+        nonlocal attempt_bytes
+        attempt_bytes += n
+        queue_result.put(("advance", name, n))
 
     try:
         for attempt in range(1, max_retries + 1):
             attempt_started = False
+            attempt_bytes = 0
 
             try:
+                if stop_event.is_set():
+                    raise DownloadStopped()
+
                 _safe_unlink(tmp)
 
                 head = session.head(
@@ -247,6 +302,7 @@ def _download_one_worker(
                     timeout=(CONNECT_TIMEOUT, 15),
                     allow_redirects=True,
                 )
+                head.raise_for_status()
 
                 total_bytes = int(head.headers.get("content-length", 0) or 0)
                 supports_range = (
@@ -257,8 +313,6 @@ def _download_one_worker(
                 if attempt == 1:
                     queue_result.put(("start", name, total_bytes))
 
-                queue_result.put(("retry", name, f"Tentativo {attempt}/{max_retries}"))
-
                 attempt_started = True
 
                 if supports_range:
@@ -267,8 +321,8 @@ def _download_one_worker(
                         url=url,
                         tmp=tmp,
                         total_bytes=total_bytes,
-                        queue_result=queue_result,
-                        name=name,
+                        advance_cb=advance_cb,
+                        stop_event=stop_event,
                         timeout=timeout,
                     )
                 else:
@@ -276,8 +330,9 @@ def _download_one_worker(
                         session=session,
                         url=url,
                         tmp=tmp,
-                        queue_result=queue_result,
-                        name=name,
+                        total_bytes=total_bytes,
+                        advance_cb=advance_cb,
+                        stop_event=stop_event,
                         timeout=timeout,
                     )
 
@@ -285,12 +340,18 @@ def _download_one_worker(
                 queue_result.put(("done", name, None))
                 return
 
+            except DownloadStopped:
+                raise
+
             except Exception as e:
                 _safe_unlink(tmp)
 
-                retryable = _is_retryable_exception(e)
+                # Il tentativo riparte da zero: tolgo dalla barra i byte già contati.
+                if attempt_bytes:
+                    queue_result.put(("advance", name, -attempt_bytes))
+                    attempt_bytes = 0
 
-                if attempt >= max_retries or not retryable:
+                if attempt >= max_retries or not _is_retryable_exception(e):
                     raise
 
                 delay = _compute_retry_delay(attempt)
@@ -298,13 +359,18 @@ def _download_one_worker(
                     queue_result.put(
                         ("retry_wait", name, f"{type(e).__name__}: {e} --- nuovo tentativo tra {delay:.1f}s")
                     )
-                time.sleep(delay)
+                if stop_event.wait(delay):
+                    raise DownloadStopped()
 
         raise RuntimeError("Retry esauriti")
 
+    except DownloadStopped:
+        _safe_unlink(tmp)
+        queue_result.put(("stopped", name, None))
+
     except Exception as e:
         _safe_unlink(tmp)
-        queue_result.put(("error", name, str(e)))
+        queue_result.put(("error", name, f"{type(e).__name__}: {e}"))
 
     finally:
         try:
@@ -364,10 +430,12 @@ class AnimeWebSite:
         self,
         start: int = -1,
         listEpisodi: Optional[List[Dict]] = None,
-        max_workers: int = 9,
+        max_workers: int = 12,
     ):
         if not listEpisodi:
             raise Exception('Lista episodi vuota o non recuperata')
+
+        max_workers = max(1, int(max_workers))
 
         download_dir, already_downloaded = self._create_or_check_download_dir()
         incomplete_file = self._create_incomplete_file(download_dir)
@@ -375,13 +443,18 @@ class AnimeWebSite:
         self.incomplete = True
 
         pending: List[Dict] = []
+        pending_names = set()
         for ep in listEpisodi:
-            if ep['name'] in already_downloaded:
+            if ep['name'] in pending_names:
+                # Stesso file di destinazione: due worker si sovrascriverebbero a vicenda.
+                tqdm.write(f"[SKIP] {ep['name']} duplicato nella lista")
+            elif ep['name'] in already_downloaded:
                 tqdm.write(f"[SKIP] {ep['name']} già scaricato")
             elif not ep.get('url'):
                 tqdm.write(f"[SKIP] {ep['name']} --- nessun URL")
             else:
                 pending.append(ep)
+                pending_names.add(ep['name'])
 
         if not pending:
             self._remove_incomplete_file(incomplete_file)
@@ -390,12 +463,16 @@ class AnimeWebSite:
 
         total_eps = len(pending)
         tqdm.write(f"\nScarico {total_eps} episodi in: {download_dir}")
-        tqdm.write("Ctrl+C per fermare\n")
+        tqdm.write("Ctrl+C per fermare (premi di nuovo per uscire subito)\n")
 
-        stop_event = threading.Event()
+        stop_event = threading.Event()   # stop richiesto nel processo principale
+        force_event = threading.Event()  # secondo Ctrl+C: niente attesa, termina subito
 
         def _sigint_handler(sig, frame):
-            stop_event.set()
+            if stop_event.is_set():
+                force_event.set()
+            else:
+                stop_event.set()
 
         original_sigint = signal.getsignal(signal.SIGINT)
         signal.signal(signal.SIGINT, _sigint_handler)
@@ -403,92 +480,128 @@ class AnimeWebSite:
         failed: List[str] = []
         download_dir_str = str(download_dir)
         result_queue: Queue = mp.Queue()
-        processes: List[Process] = []
+        worker_stop = mp.Event()          # condiviso con i worker per uno stop pulito
+        processes: Dict[str, Process] = {}  # nome episodio -> processo ancora da raccogliere
+        finished = set()                    # episodi per cui è arrivato done/error/stopped
         started = 0
         completed = 0
-        started_names = set()
         total_bytes_expected = 0
+
+        def _handle_message(msg) -> None:
+            nonlocal completed, total_bytes_expected
+            msg_type, name, value = msg
+
+            if msg_type == 'start':
+                if value and value > 0:
+                    total_bytes_expected += int(value)
+                    bytes_bar.total = total_bytes_expected
+                    bytes_bar.refresh()
+
+            elif msg_type == 'advance':
+                bytes_bar.update(int(value))
+
+            elif msg_type == 'retry_wait':
+                tqdm.write(f"[RETRY] {name}: {value}")
+
+            elif msg_type in ('done', 'error'):
+                if name in finished:
+                    return
+                finished.add(name)
+                completed += 1
+                episodes_bar.update(1)
+                if msg_type == 'done':
+                    tqdm.write(f"[OK]  {name}")
+                else:
+                    failed.append(name)
+                    tqdm.write(f"[ERR] {name}: {value}")
+
+            elif msg_type == 'stopped':
+                finished.add(name)
+
+        def _drain_queue(handle: bool = True) -> None:
+            while True:
+                try:
+                    msg = result_queue.get_nowait()
+                except (queue_mod.Empty, OSError, ValueError):
+                    return
+                if handle:
+                    _handle_message(msg)
 
         try:
             with tqdm(total=total_eps, desc='Episodi completati', unit='ep', dynamic_ncols=True, position=0) as episodes_bar, \
                  tqdm(total=0, desc='Dati scaricati', unit='B', unit_scale=True, unit_divisor=1024, dynamic_ncols=True, position=1) as bytes_bar:
 
-                while completed < total_eps:
-                    alive_count = sum(1 for p in processes if p.is_alive())
-
-                    while not stop_event.is_set() and started < total_eps and alive_count < max_workers:
+                while completed < total_eps and not stop_event.is_set():
+                    while not stop_event.is_set() and started < total_eps and len(processes) < max_workers:
                         ep = pending[started]
-                        p = Process(target=_download_one_worker, args=(ep, download_dir_str, result_queue))
+                        # Al processo passo solo stringhe: l'oggetto episodio della libreria
+                        # non serve al worker e su Windows (spawn) andrebbe serializzato.
+                        p = Process(
+                            target=_download_one_worker,
+                            args=(ep['name'], ep['url'], download_dir_str, result_queue, worker_stop),
+                            daemon=True,
+                        )
                         p.start()
-                        processes.append(p)
+                        processes[ep['name']] = p
                         started += 1
-                        alive_count += 1
 
                     if stop_event.is_set():
                         break
 
                     try:
-                        msg_type, name, value = result_queue.get(timeout=0.2)
-
-                        if msg_type == 'start':
-                            if name not in started_names:
-                                started_names.add(name)
-                                if value and value > 0:
-                                    total_bytes_expected += int(value)
-                                    bytes_bar.total = total_bytes_expected
-                                    bytes_bar.refresh()
-
-                        elif msg_type == 'advance':
-                            bytes_bar.update(int(value))
-
-                        elif msg_type == 'retry_wait':
-                            tqdm.write(f"[RETRY] {name}: {value}")
-
-                        elif msg_type == 'done':
-                            completed += 1
-                            episodes_bar.update(1)
-                            tqdm.write(f"[OK]  {name}")
-
-                        elif msg_type == 'error':
-                            completed += 1
-                            episodes_bar.update(1)
-                            failed.append(name)
-                            tqdm.write(f"[ERR] {name}: {value}")
-
+                        _handle_message(result_queue.get(timeout=0.2))
                     except queue_mod.Empty:
                         pass
+                    except InterruptedError:
+                        # Su Windows il Ctrl+C interrompe l'attesa sulla pipe: l'handler
+                        # ha già impostato stop_event, il ciclo esce al prossimo controllo.
+                        continue
 
-                    alive_processes = []
-                    for p in processes:
-                        if p.is_alive():
-                            alive_processes.append(p)
-                        else:
-                            try:
-                                p.join(timeout=0.05)
-                            except Exception:
-                                pass
-                    processes = alive_processes
+                    dead = [name for name, p in processes.items() if not p.is_alive()]
+                    if dead:
+                        # Un processo che ha già scritto il suo ultimo messaggio lo ha anche
+                        # già spedito sulla pipe: svuoto la coda prima di decidere.
+                        _drain_queue()
+                        for name in dead:
+                            p = processes.pop(name)
+                            p.join(timeout=0.05)
+                            if name not in finished:
+                                # Il worker è morto senza riportare l'esito (crash, memoria,
+                                # kill esterno...): senza questo controllo il ciclo non
+                                # raggiungerebbe mai total_eps e resterebbe appeso.
+                                _handle_message(('error', name, f"processo terminato inaspettatamente (exit code {p.exitcode})"))
 
         finally:
             if stop_event.is_set():
-                for p in processes:
+                tqdm.write("\n[!] Interruzione richiesta, chiudo i download in corso...")
+                worker_stop.set()
+                deadline = time.monotonic() + GRACEFUL_STOP_TIMEOUT
+                while (
+                    any(p.is_alive() for p in processes.values())
+                    and time.monotonic() < deadline
+                    and not force_event.is_set()
+                ):
+                    _drain_queue(handle=False)  # le barre sono già chiuse
+                    time.sleep(0.1)
+
+            for p in processes.values():
+                try:
                     if p.is_alive():
-                        try:
-                            p.terminate()
-                            p.join(timeout=2)
-                        except Exception:
-                            pass
-            else:
-                for p in processes:
-                    try:
-                        p.join(timeout=2)
-                    except Exception:
-                        pass
+                        p.terminate()
+                    p.join(timeout=2)
+                except Exception:
+                    pass
+
+            try:
+                result_queue.close()
+                result_queue.cancel_join_thread()
+            except Exception:
+                pass
 
             signal.signal(signal.SIGINT, original_sigint)
 
         if stop_event.is_set():
-            tqdm.write("\n[!] Download interrotto.")
+            tqdm.write("[!] Download interrotto.")
             self._cleanup_tmp_files(download_dir, pending)
             raise KeyboardInterrupt
 

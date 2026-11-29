@@ -180,7 +180,7 @@ class AnimeWorld(AnimeWebSite):
 
         return final_list
 
-    def downloadAnime(self, start: int = -1, listEpisodi=None, max_workers: int = 6) -> bool:
+    def downloadAnime(self, start: int = -1, listEpisodi=None, max_workers: int = 12) -> bool:
         if listEpisodi is None:
             listEpisodi = self.getEpisodeList(start)
 

@@ -1,5 +1,6 @@
 import os
 import string
+import sys
 
 import progressbar
 import requests
@@ -27,7 +28,7 @@ def cleanProgram(anime):
                 if file.endswith(".tmp"):
                     os.remove(file)
     print("Chiudo il programma")
-    exit(0)
+    sys.exit(0)
 
 def getAnimeClass(url: string):
     if "animeworld" in url:
@@ -56,11 +57,19 @@ percentuale = 0
 
 
 def sendTelegram(msg: string):
-    if os.path.exists(os.path.join(os.getcwd(), "telegram.setting")):
-        file = open(os.path.join(os.getcwd(), "telegram.setting"), 'r')
-        line = file.readline()
-        TOKEN = line.replace('\n', '')
-        line = file.readline()
-        CHAT = line.replace('\n', '')
-        url = f"https://api.telegram.org/bot{TOKEN}/sendMessage?chat_id={CHAT}&text={msg}"
-        requests.get(url)
+    setting = os.path.join(os.getcwd(), "telegram.setting")
+    if not os.path.exists(setting):
+        return
+    try:
+        with open(setting, 'r', encoding='utf-8') as file:
+            token = file.readline().strip()
+            chat = file.readline().strip()
+        # params= fa l'URL-encoding: a capo, '&', '#' ecc. non troncano più il messaggio.
+        requests.get(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            params={"chat_id": chat, "text": msg},
+            timeout=10,
+        )
+    except Exception as e:
+        # Una notifica fallita non deve mai bloccare o far crashare il download.
+        print(f"[WARN] Notifica Telegram non inviata: {type(e).__name__}")
